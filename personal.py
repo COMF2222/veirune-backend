@@ -13,7 +13,7 @@ PREFERENCE_FIELDS = {
     "theme", "language", "music_taste", "theme_presets", "quick_access", "accent_rgb",
     "panel_rgb", "panel_opacity", "panel_blur", "heading_opacity", "text_rgb", "muted_text_rgb",
     "interface_text_scale", "interface_scale", "background_opacity", "background_dim",
-    "background_blur", "background_overlay", "lyrics_scale", "lyrics_blur_past", "lyrics_auto_scroll",
+    "background_blur", "background_overlay", "cover_colors", "lyrics_scale", "lyrics_blur_past", "lyrics_auto_scroll",
     "compact_rows", "show_track_numbers", "reduced_motion", "autoplay", "normalization", "crossfade_ms", "gapless",
 }
 
@@ -45,7 +45,7 @@ def preference(key, value):
         if value is None and key != "accent_rgb": return
         if not isinstance(value, list) or len(value) != 3: raise ValueError("Invalid colour")
         for channel in value: integer(channel, 255)
-    elif key in {"normalization", "gapless", "lyrics_blur_past", "lyrics_auto_scroll", "compact_rows", "show_track_numbers", "reduced_motion", "autoplay"}:
+    elif key in {"normalization", "gapless", "lyrics_blur_past", "lyrics_auto_scroll", "compact_rows", "show_track_numbers", "reduced_motion", "autoplay", "cover_colors"}:
         if type(value) is not bool: raise ValueError("Invalid preference toggle")
     elif key in {"theme", "language"}:
         if not isinstance(value, str) or value not in ({"Dark", "Light", "System"} if key == "theme" else {"Russian", "English"}): raise ValueError("Invalid preference enum")
