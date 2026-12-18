@@ -233,15 +233,18 @@ Blocks and account denial stop new delivery. Messages are not SoundCloud DMs.
 
 The `/v1/chat/` API supports contacts, conversation summaries, paginated history,
 text and public music attachments, read receipts, one-sided archive, blocks and
-reports. Sender IDs and attachment metadata are derived server-side. A per-sender
-nonce plus request hash prevents duplicate delivery and mismatched retries.
-Pasted public SoundCloud links get a music card when resolvable. Explicit private
-music attachments and arbitrary fetch URLs are rejected.
+reports, plus friend groups with optional shared listening. Sender IDs and
+attachment metadata are derived server-side. A per-sender nonce plus request hash
+prevents duplicate delivery and mismatched retries. Pasted public SoundCloud
+links get a music card when resolvable. Explicit private music attachments and
+arbitrary fetch URLs are rejected.
 
 Schema initialization and preflight cover `chat_profiles`, `chat_threads`,
-`chat_members`, `chat_messages`, `chat_blocks` and `chat_reports`, including the
-message request hash. Existing SQLite backups include these tables; preserve the
-persistent volume. No extra environment variables or database service are needed.
+`chat_members`, `chat_messages`, `chat_blocks`, `chat_reports` and the group
+tables `chat_groups`, `chat_group_members`, `chat_group_messages`,
+`chat_group_queue` and `chat_group_listen`, including the message request hash.
+Existing SQLite backups include these tables; preserve the persistent volume. No
+extra environment variables or database service are needed.
 
 Only thread participants can read history. The owner-only
 `GET /v1/admin/chat/reports` returns reported context (five recent messages per

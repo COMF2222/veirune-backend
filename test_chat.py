@@ -63,6 +63,95 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(len(chat.messages(self.db,1,thread["id"])["messages"]),1)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM chat_reports").fetchone()[0],1)
 
+class GroupListenTest(unittest.TestCase):
+    def setUp(self):
+        self.db=sqlite3.connect(":memory:")
+        self.db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, status TEXT, updated_at INTEGER)")
+        self.db.executemany("INSERT INTO users VALUES (?,?,?,0)",[(1,"One","approved"),(2,"Two","approved"),(3,"Three","approved"),(4,"Four","approved")])
+        chat.initialize(self.db)
+        for uid in (1,2,3,4): chat.activate(self.db,uid,{"id":uid,"username":str(uid)})
+    def tearDown(self): self.db.close()
+    def test_group_membership_messages_and_inbox(self):
+        group=chat.create_group(self.db,1,"Crew",[2,3])
+        self.assertEqual([member["id"] for member in group["members"]],[1,2,3])
+        with self.assertRaises(chat.ChatError): chat.group_messages(self.db,4,group["id"])
+        message=chat.send_group(self.db,2,group["id"],{"text":"hi crew","nonce":"a"*32,"attachment":None})
+        self.assertEqual(message["sender"]["id"],2)
+        inbox=chat.inbox(self.db,3)
+        self.assertEqual(inbox["unread"],1)
+        self.assertEqual(inbox["conversations"][0]["kind"],"group")
+        self.assertEqual(inbox["conversations"][0]["memberCount"],3)
+        chat.mark_group_read(self.db,3,group["id"],message["id"])
+        self.assertEqual(chat.inbox(self.db,3)["unread"],0)
+        with self.assertRaises(chat.ChatError): chat.send_group(self.db,4,group["id"],{"text":"nope","nonce":"b"*32,"attachment":None})
+        chat.leave_group(self.db,1,group["id"])
+        self.assertEqual(chat.group_view(self.db,group["id"])["ownerId"],2)
+        self.assertEqual(len(chat.group_messages(self.db,2,group["id"])["messages"]),1)
+    def test_shared_queue_and_playback_controls(self):
+        group=chat.create_group(self.db,1,"Listen",[2,3])
+        first={"id":10,"kind":"track","title":"First","artist":"A","durationMs":60000}
+        second={"id":11,"kind":"track","title":"Second","artist":"B","durationMs":45000}
+        state=chat.listen_add(self.db,group["id"],2,first)
+        self.assertTrue(state["isPlaying"]);self.assertEqual(state["current"]["id"],10)
+        state=chat.listen_add(self.db,group["id"],3,second)
+        self.assertEqual([item["track"]["id"] for item in state["queue"]],[11])
+        self.assertEqual(state["queue"][0]["addedBy"]["id"],3)
+        paused=chat.listen_action(self.db,group["id"],1,"pause")
+        self.assertFalse(paused["isPlaying"])
+        self.assertGreater(paused["revision"],state["revision"])
+        nxt=chat.listen_action(self.db,group["id"],1,"next")
+        self.assertEqual(nxt["current"]["id"],11);self.assertEqual(nxt["queue"],[]);self.assertTrue(nxt["isPlaying"])
+        jumped=chat.listen_action(self.db,group["id"],3,"seek",position_ms=12000)
+        self.assertEqual(jumped["positionMs"],12000)
+        ended=chat.listen_state(self.db,group["id"],now=jumped["updatedAt"]+60000)
+        self.assertFalse(ended["isPlaying"]);self.assertEqual(ended["positionMs"],45000)
+
+
+class GatewayGroupRoutesTest(unittest.TestCase):
+    def setUp(self):
+        import threading
+        from contextlib import contextmanager
+        from unittest.mock import Mock
+        self.db=sqlite3.connect(":memory:")
+        self.db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, status TEXT, updated_at INTEGER)")
+        self.db.executemany("INSERT INTO users VALUES (?,?,?,0)",[(1,"One","approved"),(2,"Two","approved"),(3,"Three","approved")])
+        chat.initialize(self.db)
+        for uid in (1,2,3): chat.activate(self.db,uid,{"id":uid,"username":str(uid)})
+        @contextmanager
+        def database():
+            yield self.db
+            self.db.commit()
+        self.service=chat.Service(database,threading.RLock(),None)
+        self.service.mutual=Mock(return_value=True)
+        class Handler:
+            def __init__(self,path,body=None,command="POST"):
+                self.path,self.body_value,self.command=path,body if body is not None else {},command
+            def body(self,limit=32768):
+                if not isinstance(self.body_value,dict): raise ValueError("body")
+                return self.body_value
+            def reply(self,status,data): return status,data
+        self.Handler=Handler
+    def tearDown(self): self.db.close()
+    def test_group_and_shared_queue_routes(self):
+        from unittest.mock import Mock
+        status,group=self.service.handle(self.Handler("/v1/chat/groups",{"name":"Crew","memberIds":[2,3]}),"/v1/chat/groups",1,"token")
+        self.assertEqual(status,200);self.assertEqual(group["title"],"Crew")
+        gid=group["id"]
+        status,message=self.service.handle(self.Handler(f"/v1/chat/groups/{gid}/messages",{"text":"hello","nonce":"d"*32,"attachment":None}),f"/v1/chat/groups/{gid}/messages",2,"token")
+        self.assertEqual(status,200);self.assertEqual(message["sender"]["id"],2)
+        status,history=self.service.handle(self.Handler(f"/v1/chat/groups/{gid}/messages",command="GET"),f"/v1/chat/groups/{gid}/messages",3,"token")
+        self.assertEqual(status,200);self.assertEqual(history["kind"],"group");self.assertEqual(len(history["messages"]),1)
+        track={"id":10,"kind":"track","title":"Song","artist":"A","durationMs":60000,"url":"https://soundcloud.com/a/b","artworkUrl":None,"album":False}
+        self.service.attachment=Mock(return_value=track)
+        status,state=self.service.handle(self.Handler(f"/v1/chat/groups/{gid}/listen/queue",{"trackId":10}),f"/v1/chat/groups/{gid}/listen/queue",3,"token")
+        self.assertEqual(status,200);self.assertEqual(state["current"]["id"],10);self.assertTrue(state["isPlaying"])
+        status,paused=self.service.handle(self.Handler(f"/v1/chat/groups/{gid}/listen/playback",{"action":"pause"}),f"/v1/chat/groups/{gid}/listen/playback",1,"token")
+        self.assertEqual(status,200);self.assertFalse(paused["isPlaying"])
+        self.assertEqual(self.service.handle(self.Handler(f"/v1/chat/groups/{gid}",command="GET"),f"/v1/chat/groups/{gid}",1,"token")[1]["memberCount"],3)
+        self.assertEqual(self.service.handle(self.Handler(f"/v1/chat/groups/{gid}/leave",{}),f"/v1/chat/groups/{gid}/leave",2,"token")[0],200)
+        with self.assertRaises(chat.ChatError): self.service.handle(self.Handler(f"/v1/chat/groups/{gid}/messages",command="GET"),f"/v1/chat/groups/{gid}/messages",2,"token")
+
+
 class GatewayTest(unittest.TestCase):
     def test_both_soundcloud_follow_directions_are_required_and_send_bypasses_cache(self):
         from unittest.mock import Mock
