@@ -855,7 +855,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"id": user_id, "status": status})
             return self.reply(404, {"error": "Unknown endpoint"})
         except chat.ChatError as error:
-            status = 429 if error.code == "rate_limited" else 404 if error.code == "not_found" else 409 if error.code == "conflict" else 502 if error.code == "upstream" else 403
+            status = 429 if error.code == "rate_limited" else 404 if error.code in ("not_found","invite_not_found") else 409 if error.code == "conflict" else 502 if error.code == "upstream" else 403
             return self.reply(status, {"error":error.message,"code":error.code})
         except PermissionError as error:
             return self.reply(403, {"error": str(error)})

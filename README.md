@@ -233,18 +233,24 @@ Blocks and account denial stop new delivery. Messages are not SoundCloud DMs.
 
 The `/v1/chat/` API supports contacts, conversation summaries, paginated history,
 text and public music attachments, read receipts, one-sided archive, blocks and
-reports, plus friend groups with optional shared listening. Sender IDs and
-attachment metadata are derived server-side. A per-sender nonce plus request hash
-prevents duplicate delivery and mismatched retries. Pasted public SoundCloud
-links get a music card when resolvable. Explicit private music attachments and
-arbitrary fetch URLs are rejected.
+reports, plus friend groups with shared listening. Shared rooms support
+temporary invite codes, host-only playback, remote transfer, seek locking,
+voted/liked queue items, emoji and timestamped reactions, per-track session
+history, and saving a room session to a private SoundCloud playlist. Sender IDs
+and attachment metadata are derived server-side. A per-sender nonce plus request
+hash prevents duplicate delivery and mismatched retries. Pasted public
+SoundCloud links get a music card when resolvable. Explicit private music
+attachments and arbitrary fetch URLs are rejected.
 
 Schema initialization and preflight cover `chat_profiles`, `chat_threads`,
 `chat_members`, `chat_messages`, `chat_blocks`, `chat_reports` and the group
 tables `chat_groups`, `chat_group_members`, `chat_group_messages`,
-`chat_group_queue` and `chat_group_listen`, including the message request hash.
-Existing SQLite backups include these tables; preserve the persistent volume. No
-extra environment variables or database service are needed.
+`chat_group_queue`, `chat_group_queue_votes`, `chat_group_queue_likes`,
+`chat_group_listen`, `chat_group_sessions`, `chat_group_session_tracks`,
+`chat_group_session_participants`, `chat_group_reactions` and
+`chat_group_invites`, including the message request hash and additive room
+columns. Existing SQLite backups include these tables; preserve the persistent
+volume. No extra environment variables or database service are needed.
 
 Only thread participants can read history. The owner-only
 `GET /v1/admin/chat/reports` returns reported context (five recent messages per
@@ -255,10 +261,14 @@ end-to-end encryption. Disabled users cannot access authenticated chat routes.
 
 Limits: 32 KiB request bodies, 4000 text characters, 50 messages per page, 100
 inbox summaries, 200 registered contact candidates, 30 new messages/minute and
-300/hour per sender. Cached retries do not use the send quota. Client polling is
-3 seconds for an open visible chat and 15 seconds for the visible inbox badge.
-The shared-IP request throttle has a separate chat bucket, while send quotas are
-per identity. Deploy this backend before distributing the supporting client.
+300/hour per sender. Groups hold up to 10 members including the owner and join
+through expiring 10-character invite codes (1–168 hours). Room reactions allow
+quick emojis or up to 140 characters and optional track timestamps; invite and
+reaction payloads are validated server-side. Cached retries do not use the send
+quota. Client polling is 1.5 seconds for an open visible room, 3 seconds for an
+open visible chat and 15 seconds for the visible inbox badge. The shared-IP
+request throttle has a separate chat bucket, while send quotas are per identity.
+Deploy this backend before distributing the supporting client.
 
 
 ## Mobile clients

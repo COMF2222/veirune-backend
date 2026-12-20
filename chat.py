@@ -2,12 +2,15 @@
 import hashlib
 import json
 import re
+import secrets
 import time
 import urllib.parse
 from concurrency import Flights
 from media import MediaError
 
 MAX_BODY = 32 * 1024
+MAX_GROUP_MEMBERS = 10
+REACTION_EMOJIS = {"🔥","❤️","❤","😂","🤯","🥹","👏","🎉","💯","🙌","😍","🤝","🎵"}
 API = "https://api.soundcloud.com"
 
 
@@ -36,6 +39,23 @@ def initialize(db):
     db.execute("CREATE TABLE IF NOT EXISTS chat_group_queue (id INTEGER PRIMARY KEY,group_id INTEGER NOT NULL,track TEXT NOT NULL,added_by INTEGER NOT NULL,created_at INTEGER NOT NULL)")
     db.execute("CREATE INDEX IF NOT EXISTS chat_group_queue_group ON chat_group_queue(group_id,id)")
     db.execute("CREATE TABLE IF NOT EXISTS chat_group_listen (group_id INTEGER PRIMARY KEY,current TEXT,position_ms INTEGER NOT NULL DEFAULT 0,is_playing INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL,revision INTEGER NOT NULL DEFAULT 0,updated_by INTEGER)")
+    listen_columns={row[1] for row in db.execute("PRAGMA table_info(chat_group_listen)")}
+    if "controller_id" not in listen_columns: db.execute("ALTER TABLE chat_group_listen ADD COLUMN controller_id INTEGER")
+    if "host_only" not in listen_columns: db.execute("ALTER TABLE chat_group_listen ADD COLUMN host_only INTEGER NOT NULL DEFAULT 0")
+    if "seek_locked" not in listen_columns: db.execute("ALTER TABLE chat_group_listen ADD COLUMN seek_locked INTEGER NOT NULL DEFAULT 0")
+    db.execute("CREATE TABLE IF NOT EXISTS chat_group_queue_votes (group_id INTEGER NOT NULL,item_id INTEGER NOT NULL,user_id INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(item_id,user_id))")
+    db.execute("CREATE INDEX IF NOT EXISTS chat_group_queue_votes_group ON chat_group_queue_votes(group_id,item_id)")
+    db.execute("CREATE TABLE IF NOT EXISTS chat_group_queue_likes (group_id INTEGER NOT NULL,item_id INTEGER NOT NULL,user_id INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(item_id,user_id))")
+    db.execute("CREATE INDEX IF NOT EXISTS chat_group_queue_likes_group ON chat_group_queue_likes(group_id,item_id)")
+    db.execute("CREATE TABLE IF NOT EXISTS chat_group_sessions (id INTEGER PRIMARY KEY,group_id INTEGER NOT NULL,started_at INTEGER NOT NULL,ended_at INTEGER,created_by INTEGER)")
+    db.execute("CREATE INDEX IF NOT EXISTS chat_group_sessions_group ON chat_group_sessions(group_id,id)")
+    db.execute("CREATE TABLE IF NOT EXISTS chat_group_session_tracks (id INTEGER PRIMARY KEY,session_id INTEGER NOT NULL,track TEXT NOT NULL,started_at INTEGER NOT NULL,added_by INTEGER)")
+    db.execute("CREATE INDEX IF NOT EXISTS chat_group_session_tracks_session ON chat_group_session_tracks(session_id,id)")
+    db.execute("CREATE TABLE IF NOT EXISTS chat_group_session_participants (session_id INTEGER NOT NULL,user_id INTEGER NOT NULL,PRIMARY KEY(session_id,user_id))")
+    db.execute("CREATE TABLE IF NOT EXISTS chat_group_reactions (id INTEGER PRIMARY KEY,group_id INTEGER NOT NULL,user_id INTEGER NOT NULL,emoji TEXT,text TEXT,position_ms INTEGER,track_id INTEGER,created_at INTEGER NOT NULL)")
+    db.execute("CREATE INDEX IF NOT EXISTS chat_group_reactions_group ON chat_group_reactions(group_id,id)")
+    db.execute("CREATE TABLE IF NOT EXISTS chat_group_invites (code TEXT PRIMARY KEY,group_id INTEGER NOT NULL,created_by INTEGER NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,uses INTEGER NOT NULL DEFAULT 0)")
+    db.execute("CREATE INDEX IF NOT EXISTS chat_group_invites_group ON chat_group_invites(group_id)")
 
 
 def identity(value):
@@ -241,11 +261,67 @@ def leave_group(db, uid, group):
     db.execute("DELETE FROM chat_group_members WHERE group_id=? AND user_id=?",(group,uid))
     remaining=db.execute("SELECT user_id FROM chat_group_members WHERE group_id=? ORDER BY joined_at,user_id",(group,)).fetchall()
     if not remaining:
-        for table in ("chat_group_messages","chat_group_queue","chat_group_listen","chat_groups"):
-            column="group_id" if table!="chat_groups" else "id"
-            db.execute(f"DELETE FROM {table} WHERE {column}=?",(group,))
-    elif row[2]==uid:
-        db.execute("UPDATE chat_groups SET owner_id=? WHERE id=?",(remaining[0][0],group))
+        for table in ("chat_group_messages","chat_group_queue","chat_group_listen","chat_group_reactions","chat_group_invites"):
+            db.execute(f"DELETE FROM {table} WHERE group_id=?",(group,))
+        db.execute("DELETE FROM chat_group_queue_votes WHERE group_id=?",(group,))
+        db.execute("DELETE FROM chat_group_queue_likes WHERE group_id=?",(group,))
+        db.execute("DELETE FROM chat_group_session_tracks WHERE session_id IN (SELECT id FROM chat_group_sessions WHERE group_id=?)",(group,))
+        db.execute("DELETE FROM chat_group_session_participants WHERE session_id IN (SELECT id FROM chat_group_sessions WHERE group_id=?)",(group,))
+        db.execute("DELETE FROM chat_group_sessions WHERE group_id=?",(group,))
+        db.execute("DELETE FROM chat_groups WHERE id=?",(group,))
+    else:
+        new_owner=remaining[0][0]
+        if row[2]==uid: db.execute("UPDATE chat_groups SET owner_id=? WHERE id=?",(new_owner,group))
+        db.execute("UPDATE chat_group_listen SET controller_id=? WHERE group_id=? AND controller_id=?",(new_owner,group,uid))
+
+
+def active_session(db, group):
+    row=db.execute("SELECT id FROM chat_group_sessions WHERE group_id=? AND ended_at IS NULL ORDER BY id DESC LIMIT 1",(group,)).fetchone()
+    return row[0] if row else None
+
+
+def latest_session_id(db, group):
+    row=db.execute("SELECT id FROM chat_group_sessions WHERE group_id=? ORDER BY id DESC LIMIT 1",(group,)).fetchone()
+    return row[0] if row else None
+
+
+def touch_session_participant(db, session, uid):
+    if session and uid: db.execute("INSERT OR IGNORE INTO chat_group_session_participants(session_id,user_id) VALUES (?,?)",(session,uid))
+
+
+def open_session(db, group, uid, now):
+    session=active_session(db,group)
+    if not session:
+        cursor=db.execute("INSERT INTO chat_group_sessions(group_id,started_at,created_by) VALUES (?,?,?)",(group,now,uid))
+        session=cursor.lastrowid
+    touch_session_participant(db,session,uid)
+    return session
+
+
+def record_track_start(db, group, uid, track, now):
+    session=open_session(db,group,uid,now)
+    db.execute("INSERT INTO chat_group_session_tracks(session_id,track,started_at,added_by) VALUES (?,?,?,?)",
+               (session,json.dumps(track,ensure_ascii=False),now,uid))
+    return session
+
+
+def close_session(db, group, now):
+    db.execute("UPDATE chat_group_sessions SET ended_at=? WHERE group_id=? AND ended_at IS NULL",(now,group))
+
+
+def next_queue_row(db, group):
+    return db.execute("SELECT q.id,q.track FROM chat_group_queue q WHERE q.group_id=? ORDER BY (SELECT COUNT(*) FROM chat_group_queue_votes v WHERE v.item_id=q.id) DESC, q.id ASC LIMIT 1",(group,)).fetchone()
+
+
+def remove_queue_item(db, item_id):
+    db.execute("DELETE FROM chat_group_queue_votes WHERE item_id=?",(item_id,))
+    db.execute("DELETE FROM chat_group_queue_likes WHERE item_id=?",(item_id,))
+    db.execute("DELETE FROM chat_group_queue WHERE id=?",(item_id,))
+
+
+def reaction_view(db, row):
+    return {"id":row[0],"groupId":row[1],"userId":row[2],"user":person(db,row[2]),"emoji":row[3],
+            "text":row[4],"positionMs":row[5],"trackId":row[6],"createdAt":row[7]}
 
 
 def listen_write(db, group, current, position_ms, playing, updated_at, revision, updated_by):
@@ -253,68 +329,104 @@ def listen_write(db, group, current, position_ms, playing, updated_at, revision,
                (group,json.dumps(current,ensure_ascii=False) if current is not None else None,int(position_ms),1 if playing else 0,int(updated_at),int(revision),updated_by))
 
 
-def listen_state(db, group, now=None):
+def listen_state(db, group, now=None, uid=None):
     now=int(time.time()*1000) if now is None else int(now)
-    row=db.execute("SELECT current,position_ms,is_playing,updated_at,revision,updated_by FROM chat_group_listen WHERE group_id=?",(group,)).fetchone()
+    owner_row=db.execute("SELECT owner_id FROM chat_groups WHERE id=?",(group,)).fetchone()
+    owner_id=owner_row[0] if owner_row else 0
+    row=db.execute("SELECT current,position_ms,is_playing,updated_at,revision,updated_by,controller_id,host_only,seek_locked FROM chat_group_listen WHERE group_id=?",(group,)).fetchone()
     current=None; position=0; playing=False; updated=now; revision=0; updated_by=None
+    controller_id=owner_id; host_only=False; seek_locked=False
     if row:
         current=json.loads(row[0]) if row[0] else None
         position=row[1]; playing=bool(row[2]); updated=row[3]; revision=row[4]; updated_by=row[5]
+        controller_id=row[6] or owner_id; host_only=bool(row[7]); seek_locked=bool(row[8])
         if playing and current:
             duration=int(current.get("durationMs") or 0)
             if duration>0:
                 position=row[1]+max(0,now-updated)
                 if position>=duration:
-                    changed=False
+                    changed=False; ended=False
                     while current and duration>0 and position>=duration:
                         remaining=position-duration
-                        nxt=db.execute("SELECT id,track FROM chat_group_queue WHERE group_id=? ORDER BY id LIMIT 1",(group,)).fetchone()
+                        nxt=next_queue_row(db,group)
                         if nxt:
-                            db.execute("DELETE FROM chat_group_queue WHERE id=?",(nxt[0],))
+                            remove_queue_item(db,nxt[0])
                             current=json.loads(nxt[1]); position=remaining; duration=int(current.get("durationMs") or 0); changed=True
+                            record_track_start(db,group,uid,current,now)
                         else:
-                            position=duration; playing=False; changed=True; break
+                            position=duration; playing=False; changed=True; ended=True; break
                     if changed:
                         revision+=1; updated=now
                         listen_write(db,group,current,position,playing,updated,revision,updated_by)
+                        if ended: close_session(db,group,now)
             else:
                 position=row[1]+max(0,now-updated)
+    current_duration=int(current.get("durationMs") or 0) if current else 0
+    has_queue=bool(db.execute("SELECT 1 FROM chat_group_queue WHERE group_id=? LIMIT 1",(group,)).fetchone())
+    finished=bool(current and not playing and current_duration>0 and position>=current_duration and not has_queue)
+    session=active_session(db,group)
+    if current and not session and not finished:
+        record_track_start(db,group,uid,current,updated)
+        session=active_session(db,group)
+    elif session and uid and (current or playing):
+        touch_session_participant(db,session,uid)
     queue=[]
-    for row in db.execute("SELECT id,track,added_by,created_at FROM chat_group_queue WHERE group_id=? ORDER BY id",(group,)):
-        queue.append({"id":row[0],"track":json.loads(row[1]),"addedBy":person(db,row[2]),"addedAt":row[3]})
-    return {"groupId":group,"active":bool(current) or bool(queue) or playing,"current":current,"positionMs":max(0,int(position)),"isPlaying":bool(playing),"updatedAt":updated,"revision":revision,"queue":queue,"serverNow":now}
+    for item in db.execute("SELECT q.id,q.track,q.added_by,q.created_at,(SELECT COUNT(*) FROM chat_group_queue_votes v WHERE v.item_id=q.id),(SELECT COUNT(*) FROM chat_group_queue_likes l WHERE l.item_id=q.id) FROM chat_group_queue q WHERE q.group_id=? ORDER BY (SELECT COUNT(*) FROM chat_group_queue_votes v WHERE v.item_id=q.id) DESC, q.id ASC",(group,)).fetchall():
+        entry={"id":item[0],"track":json.loads(item[1]),"addedBy":person(db,item[2]),"addedAt":item[3],"votes":item[4],"likes":item[5],"voted":False,"liked":False}
+        if uid:
+            entry["voted"]=bool(db.execute("SELECT 1 FROM chat_group_queue_votes WHERE item_id=? AND user_id=?",(item[0],uid)).fetchone())
+            entry["liked"]=bool(db.execute("SELECT 1 FROM chat_group_queue_likes WHERE item_id=? AND user_id=?",(item[0],uid)).fetchone())
+        queue.append(entry)
+    reaction_rows=db.execute("SELECT id,group_id,user_id,emoji,text,position_ms,track_id,created_at FROM chat_group_reactions WHERE group_id=? ORDER BY id DESC LIMIT 30",(group,)).fetchall()
+    reactions=[reaction_view(db,item) for item in reversed(reaction_rows)]
+    return {"groupId":group,"active":bool(current) or bool(queue) or playing,"current":current,
+            "positionMs":max(0,int(position)),"isPlaying":bool(playing),"updatedAt":updated,"revision":revision,
+            "queue":queue,"serverNow":now,"ownerId":owner_id,"controllerId":controller_id,
+            "controller":person(db,controller_id),"hostOnly":host_only,"seekLocked":seek_locked,
+            "sessionId":session or latest_session_id(db,group),"reactions":reactions}
 
 
 def listen_add(db, group, uid, track):
     now=int(time.time()*1000)
-    listen_state(db,group,now)
+    listen_state(db,group,now,uid)
     row=db.execute("SELECT current,position_ms,is_playing,updated_at,revision,updated_by FROM chat_group_listen WHERE group_id=?",(group,)).fetchone()
     if not row or not row[0]:
         listen_write(db,group,track,0,True,now,(row[4] if row else 0)+1,uid)
+        record_track_start(db,group,uid,track,now)
     else:
-        db.execute("INSERT INTO chat_group_queue(group_id,track,added_by,created_at) VALUES (?,?,?,?)",(group,json.dumps(track,ensure_ascii=False),uid,now))
-    return listen_state(db,group,now)
+        db.execute("INSERT INTO chat_group_queue(group_id,track,added_by,created_at) VALUES (?,?,?,?)",
+                   (group,json.dumps(track,ensure_ascii=False),uid,now))
+        touch_session_participant(db,active_session(db,group),uid)
+    return listen_state(db,group,now,uid)
 
 
 def listen_action(db, group, uid, action, position_ms=0, item_id=0):
     if action not in ("play","pause","seek","next","jump"): raise ValueError("Invalid listening action")
     now=int(time.time()*1000)
-    listen_state(db,group,now)
-    row=db.execute("SELECT current,position_ms,is_playing,updated_at,revision,updated_by FROM chat_group_listen WHERE group_id=?",(group,)).fetchone()
+    listen_state(db,group,now,uid)
+    owner_row=db.execute("SELECT owner_id FROM chat_groups WHERE id=?",(group,)).fetchone()
+    owner=owner_row[0] if owner_row else 0
+    row=db.execute("SELECT current,position_ms,is_playing,updated_at,revision,updated_by,controller_id,host_only,seek_locked FROM chat_group_listen WHERE group_id=?",(group,)).fetchone()
     current=json.loads(row[0]) if row and row[0] else None
     position=row[1] if row else 0
     playing=bool(row[2]) if row else False
     updated=row[3] if row else now
     revision=row[4] if row else 0
+    controller=row[6] if row and row[6] else owner
+    host_only=bool(row[7]) if row else False
+    seek_locked=bool(row[8]) if row else False
+    if seek_locked and action=="seek": raise ChatError("seek_locked","Seeking is locked by the host")
+    if host_only and uid!=controller: raise ChatError("host_only","Only the host can control playback")
     duration=int(current.get("durationMs") or 0) if current else 0
+    ended=False; started=None
     if action=="play":
         if not current:
-            nxt=db.execute("SELECT id,track FROM chat_group_queue WHERE group_id=? ORDER BY id LIMIT 1",(group,)).fetchone()
+            nxt=next_queue_row(db,group)
             if not nxt: raise ChatError("not_found","Nothing to play")
-            db.execute("DELETE FROM chat_group_queue WHERE id=?",(nxt[0],))
-            current=json.loads(nxt[1]); position=0; duration=int(current.get("durationMs") or 0)
+            remove_queue_item(db,nxt[0])
+            current=json.loads(nxt[1]); position=0; duration=int(current.get("durationMs") or 0); started=current
         elif duration>0 and position>=duration:
-            position=0
+            position=0; started=current
         playing=True
     elif action=="pause":
         if playing:
@@ -325,21 +437,203 @@ def listen_action(db, group, uid, action, position_ms=0, item_id=0):
         if type(position_ms) is not int or position_ms<0 or position_ms>=2**53: raise ValueError("Invalid seek position")
         position=min(position_ms,duration) if duration>0 else position_ms
     elif action=="next":
-        nxt=db.execute("SELECT id,track FROM chat_group_queue WHERE group_id=? ORDER BY id LIMIT 1",(group,)).fetchone()
+        nxt=next_queue_row(db,group)
         if nxt:
-            db.execute("DELETE FROM chat_group_queue WHERE id=?",(nxt[0],))
-            current=json.loads(nxt[1]); position=0; playing=True
+            remove_queue_item(db,nxt[0])
+            current=json.loads(nxt[1]); position=0; playing=True; started=current
         else:
             if current and duration>0: position=duration
-            playing=False
+            playing=False; ended=True
     elif action=="jump":
         item=identity(item_id)
-        nxt=db.execute("SELECT id,track FROM chat_group_queue WHERE id=? AND group_id=?",(item,group)).fetchone()
+        nxt=db.execute("SELECT q.id,q.track FROM chat_group_queue q WHERE q.id=? AND q.group_id=?",(item,group)).fetchone()
         if not nxt: raise ChatError("not_found","Queued track not found")
-        db.execute("DELETE FROM chat_group_queue WHERE id=?",(nxt[0],))
-        current=json.loads(nxt[1]); position=0; playing=True
+        remove_queue_item(db,nxt[0])
+        current=json.loads(nxt[1]); position=0; playing=True; started=current
+    if started:
+        record_track_start(db,group,uid,started,now)
+    else:
+        touch_session_participant(db,active_session(db,group),uid)
     listen_write(db,group,current,position,playing,now,revision+1,uid)
-    return listen_state(db,group,now)
+    if ended: close_session(db,group,now)
+    return listen_state(db,group,now,uid)
+
+
+def listen_vote(db, group, uid, item_id, active):
+    if type(active) is not bool: raise ValueError("Invalid vote")
+    identity(item_id)
+    if not db.execute("SELECT 1 FROM chat_group_queue WHERE id=? AND group_id=?",(item_id,group)).fetchone():
+        raise ChatError("not_found","Queued track not found")
+    if active: db.execute("INSERT OR IGNORE INTO chat_group_queue_votes(group_id,item_id,user_id,created_at) VALUES (?,?,?,?)",(group,item_id,uid,int(time.time()*1000)))
+    else: db.execute("DELETE FROM chat_group_queue_votes WHERE item_id=? AND user_id=?",(item_id,uid))
+    touch_session_participant(db,active_session(db,group),uid)
+    return listen_state(db,group,uid=uid)
+
+
+def listen_like(db, group, uid, item_id, active):
+    if type(active) is not bool: raise ValueError("Invalid like")
+    identity(item_id)
+    if not db.execute("SELECT 1 FROM chat_group_queue WHERE id=? AND group_id=?",(item_id,group)).fetchone():
+        raise ChatError("not_found","Queued track not found")
+    if active: db.execute("INSERT OR IGNORE INTO chat_group_queue_likes(group_id,item_id,user_id,created_at) VALUES (?,?,?,?)",(group,item_id,uid,int(time.time()*1000)))
+    else: db.execute("DELETE FROM chat_group_queue_likes WHERE item_id=? AND user_id=?",(item_id,uid))
+    touch_session_participant(db,active_session(db,group),uid)
+    return listen_state(db,group,uid=uid)
+
+
+def listen_settings(db, group, uid, payload):
+    if not isinstance(payload,dict) or not payload or not set(payload)<={"hostOnly","seekLocked","controllerId"}:
+        raise ValueError("Invalid room settings")
+    group_row(db,uid,group)
+    owner=db.execute("SELECT owner_id FROM chat_groups WHERE id=?",(group,)).fetchone()[0]
+    row=db.execute("SELECT controller_id,host_only,seek_locked,revision FROM chat_group_listen WHERE group_id=?",(group,)).fetchone()
+    controller=(row[0] if row and row[0] else owner)
+    if uid not in (controller,owner): raise ChatError("forbidden","Only the host can manage the room")
+    host_only=bool(row[1]) if row else False
+    seek_locked=bool(row[2]) if row else False
+    revision=(row[3] if row else 0)+1
+    if "hostOnly" in payload:
+        if type(payload["hostOnly"]) is not bool: raise ValueError("Invalid host setting")
+        host_only=payload["hostOnly"]
+    if "seekLocked" in payload:
+        if type(payload["seekLocked"]) is not bool: raise ValueError("Invalid seek lock")
+        seek_locked=payload["seekLocked"]
+    if "controllerId" in payload:
+        target=identity(payload["controllerId"])
+        if not db.execute("SELECT 1 FROM chat_group_members WHERE group_id=? AND user_id=?",(group,target)).fetchone():
+            raise ValueError("Invalid host")
+        controller=target
+    now=int(time.time()*1000)
+    if row:
+        db.execute("UPDATE chat_group_listen SET controller_id=?,host_only=?,seek_locked=?,revision=?,updated_by=? WHERE group_id=?",
+                   (controller,1 if host_only else 0,1 if seek_locked else 0,revision,uid,group))
+    else:
+        db.execute("INSERT INTO chat_group_listen(group_id,current,position_ms,is_playing,updated_at,revision,updated_by,controller_id,host_only,seek_locked) VALUES (?,NULL,0,0,?,?,?,?,?,?)",
+                   (group,now,revision,uid,controller,1 if host_only else 0,1 if seek_locked else 0))
+    return listen_state(db,group,uid=uid)
+
+
+def listen_history(db, group, uid, limit=20):
+    group_row(db,uid,group)
+    limit=max(1,min(int(limit),50))
+    sessions=[]
+    for sid,started,ended,creator in db.execute("SELECT id,started_at,ended_at,created_by FROM chat_group_sessions WHERE group_id=? ORDER BY id DESC LIMIT ?",(group,limit)).fetchall():
+        tracks=[]
+        for raw,at,added_by in db.execute("SELECT track,started_at,added_by FROM chat_group_session_tracks WHERE session_id=? ORDER BY id LIMIT 200",(sid,)).fetchall():
+            tracks.append({"track":json.loads(raw),"startedAt":at,"addedBy":person(db,added_by) if added_by else None})
+        participants=[person(db,item[0]) for item in db.execute("SELECT user_id FROM chat_group_session_participants WHERE session_id=? ORDER BY user_id",(sid,)).fetchall() if person(db,item[0])]
+        sessions.append({"id":sid,"groupId":group,"startedAt":started,"endedAt":ended,"createdBy":person(db,creator) if creator else None,"participants":participants,"tracks":tracks})
+    return {"sessions":sessions}
+
+
+def listen_save_tracks(db, group, uid, session_id=None, include_queue=False):
+    group_row(db,uid,group)
+    if session_id is None:
+        row=db.execute("SELECT id FROM chat_group_sessions WHERE group_id=? ORDER BY id DESC LIMIT 1",(group,)).fetchone()
+        if not row: raise ChatError("not_found","Nothing to save")
+        session_id=row[0]
+    else:
+        identity(session_id)
+        if not db.execute("SELECT 1 FROM chat_group_sessions WHERE id=? AND group_id=?",(session_id,group)).fetchone():
+            raise ChatError("not_found","Session not found")
+    tracks=[]; seen=set()
+    def add(track):
+        if isinstance(track,dict) and type(track.get("id")) is int and track["id"] not in seen:
+            seen.add(track["id"]); tracks.append(track)
+    for (raw,) in db.execute("SELECT track FROM chat_group_session_tracks WHERE session_id=? ORDER BY id",(session_id,)).fetchall():
+        add(json.loads(raw))
+    if include_queue:
+        for item in db.execute("SELECT q.track FROM chat_group_queue q WHERE q.group_id=? ORDER BY (SELECT COUNT(*) FROM chat_group_queue_votes v WHERE v.item_id=q.id) DESC, q.id ASC",(group,)).fetchall():
+            add(json.loads(item[0]))
+    return tracks[:200]
+
+
+def listen_react(db, group, uid, payload):
+    if not isinstance(payload,dict) or not payload or not set(payload)<={"emoji","text","positionMs"}:
+        raise ValueError("Invalid reaction")
+    emoji=payload.get("emoji"); text=payload.get("text"); position_ms=payload.get("positionMs")
+    if emoji is not None and (not isinstance(emoji,str) or emoji not in REACTION_EMOJIS): raise ValueError("Invalid reaction emoji")
+    if text is not None:
+        if not isinstance(text,str): raise ValueError("Invalid reaction text")
+        text=text.strip()
+        if not text or len(text)>140 or any(ord(ch)<32 and ch not in "\n\t" for ch in text): raise ValueError("Invalid reaction text")
+    if emoji is None and text is None: raise ValueError("Reaction is empty")
+    if position_ms is not None and (type(position_ms) is not int or position_ms<0 or position_ms>=2**53): raise ValueError("Invalid reaction position")
+    now=int(time.time()*1000)
+    state=listen_state(db,group,now,uid)
+    current=state["current"]
+    if position_ms is not None:
+        if not current: raise ChatError("not_found","Nothing is playing")
+        duration=int(current.get("durationMs") or 0)
+        if duration>0: position_ms=min(position_ms,duration)
+    track_id=current.get("id") if current else None
+    cursor=db.execute("INSERT INTO chat_group_reactions(group_id,user_id,emoji,text,position_ms,track_id,created_at) VALUES (?,?,?,?,?,?,?)",(group,uid,emoji,text,position_ms,track_id,now))
+    touch_session_participant(db,active_session(db,group),uid)
+    row=db.execute("SELECT id,group_id,user_id,emoji,text,position_ms,track_id,created_at FROM chat_group_reactions WHERE id=?",(cursor.lastrowid,)).fetchone()
+    return reaction_view(db,row)
+
+
+def listen_reactions(db, group, uid, track_id=None, limit=100):
+    group_row(db,uid,group)
+    limit=max(1,min(int(limit),200))
+    if track_id is not None:
+        identity(track_id)
+        rows=db.execute("SELECT id,group_id,user_id,emoji,text,position_ms,track_id,created_at FROM chat_group_reactions WHERE group_id=? AND track_id=? ORDER BY id DESC LIMIT ?",(group,track_id,limit)).fetchall()
+    else:
+        rows=db.execute("SELECT id,group_id,user_id,emoji,text,position_ms,track_id,created_at FROM chat_group_reactions WHERE group_id=? ORDER BY id DESC LIMIT ?",(group,limit)).fetchall()
+    return {"reactions":[reaction_view(db,item) for item in reversed(rows)]}
+
+
+def invite_code(raw):
+    if not isinstance(raw,str): raise ChatError("invite_not_found","Invite not found or expired")
+    code=raw.strip().upper()
+    if not re.fullmatch(r"[A-F0-9]{10}",code): raise ChatError("invite_not_found","Invite not found or expired")
+    return code
+
+
+def create_invite(db, uid, group, ttl_hours=24):
+    group_row(db,uid,group)
+    if type(ttl_hours) is not int or not 1<=ttl_hours<=168: raise ValueError("Invalid invite lifetime")
+    now=int(time.time()*1000)
+    expires=now+ttl_hours*3600*1000
+    for _ in range(8):
+        code=secrets.token_hex(5).upper()
+        if not db.execute("SELECT 1 FROM chat_group_invites WHERE code=?",(code,)).fetchone():
+            db.execute("INSERT INTO chat_group_invites(code,group_id,created_by,created_at,expires_at) VALUES (?,?,?,?,?)",(code,group,uid,now,expires))
+            return {"code":code,"groupId":group,"expiresAt":expires}
+    raise ChatError("upstream","Could not create invite")
+
+
+def invite_row(db, code):
+    code=invite_code(code)
+    row=db.execute("SELECT i.code,i.group_id,i.created_by,i.created_at,i.expires_at,i.uses,g.title,g.owner_id FROM chat_group_invites i JOIN chat_groups g ON g.id=i.group_id WHERE i.code=?",(code,)).fetchone()
+    if not row or row[4]<=int(time.time()*1000): raise ChatError("invite_not_found","Invite not found or expired")
+    return row
+
+
+def invite_preview(db, uid, code):
+    row=invite_row(db,code)
+    member_count=db.execute("SELECT COUNT(*) FROM chat_group_members WHERE group_id=?",(row[1],)).fetchone()[0]
+    joined=bool(db.execute("SELECT 1 FROM chat_group_members WHERE group_id=? AND user_id=?",(row[1],uid)).fetchone())
+    return {"code":row[0],"groupId":row[1],"title":row[6],"ownerId":row[7],"memberCount":member_count,"expiresAt":row[4],"joined":joined}
+
+
+def join_invite(db, uid, code):
+    row=invite_row(db,code)
+    group=row[1]
+    if db.execute("SELECT 1 FROM chat_group_members WHERE group_id=? AND user_id=?",(group,uid)).fetchone():
+        return group_view(db,group)
+    if not available(db,uid): raise ChatError("unavailable","This account is not available in chat")
+    if blocked(db,uid,row[2]): raise ChatError("blocked","Messaging is blocked")
+    members=[item[0] for item in db.execute("SELECT user_id FROM chat_group_members WHERE group_id=?",(group,)).fetchall()]
+    if len(members)>=MAX_GROUP_MEMBERS: raise ChatError("group_full","This group is full")
+    for member in members:
+        if blocked(db,uid,member): raise ChatError("blocked","Messaging is blocked")
+    now=int(time.time()*1000)
+    max_read=db.execute("SELECT COALESCE(MAX(id),0) FROM chat_group_messages WHERE group_id=?",(group,)).fetchone()[0]
+    db.execute("INSERT INTO chat_group_members(group_id,user_id,read_id,archived,joined_at) VALUES (?,?,?,0,?)",(group,uid,max_read,now))
+    db.execute("UPDATE chat_group_invites SET uses=uses+1 WHERE code=?",(row[0],))
+    return group_view(db,group)
 
 
 def inbox(db, uid):
@@ -427,6 +721,18 @@ class Service:
             if kind not in ("track","playlist"): return None
             return self.attachment({"kind":kind,"id":int(resolved.get("id") or resolved["urn"].rsplit(":",1)[-1])},token)
         except (ChatError,MediaError,TimeoutError,ValueError,KeyError,TypeError): return None
+
+    def create_playlist(self, token, title, tracks):
+        payload={"playlist":{"title":title[:80],"sharing":"private","tracks":[{"urn":f"soundcloud:tracks:{track['id']}"} for track in tracks[:200]]}}
+        body=json.dumps(payload).encode()
+        with self.relay.admission("metadata"), self.relay.open(API+"/playlists",token=token,method="POST",body=body,headers={"Content-Type":"application/json"}) as response:
+            if response.status==401: raise MediaError(401,"SoundCloud session expired; sign in again")
+            if response.status not in (200,201): raise ChatError("upstream","Could not save playlist")
+            try: data=json.loads(self.relay.read(response,2*1024*1024))
+            except (ValueError,TypeError): raise ChatError("upstream","Could not read SoundCloud data") from None
+            try: playlist_id=int(data.get("id") or data.get("urn","").rsplit(":",1)[-1])
+            except (ValueError,KeyError,TypeError): raise ChatError("upstream","SoundCloud did not return a playlist") from None
+            return {"id":playlist_id,"title":str(data.get("title",title))[:512],"permalinkUrl":public_url(data.get("permalink_url")),"trackCount":len(tracks[:200])}
 
     def following_ids(self, uid, token):
         def fetch():
@@ -580,12 +886,22 @@ class Service:
                 if body: raise ValueError("Invalid chat action")
                 with self.db_lock,self.database() as db: leave_group(db,uid,group)
                 return handler.reply(200,{"ok":True})
-        match=re.fullmatch(r"/v1/chat/groups/(\d+)/listen(?:/(queue|playback))?",path)
+        match=re.fullmatch(r"/v1/chat/groups/(\d+)/listen/queue/(\d+)/(vote|like)",path)
+        if match:
+            group=int(match[1]); item_id=int(match[2]); queue_action=match[3]
+            if verb!="POST": raise ValueError("Invalid queue action")
+            body=handler.body(MAX_BODY)
+            if set(body)!={"active"} or type(body["active"]) is not bool: raise ValueError("Invalid queue action")
+            with self.db_lock,self.database() as db:
+                group_row(db,uid,group)
+                if queue_action=="vote": result=listen_vote(db,group,uid,item_id,body["active"])
+                else: result=listen_like(db,group,uid,item_id,body["active"])
+            return handler.reply(200,result)
+        match=re.fullmatch(r"/v1/chat/groups/(\d+)/listen(?:/(queue|playback|settings|host|save|history|reactions))?",path)
         if match:
             group=int(match[1]);action=match[2]
-            with self.db_lock,self.database() as db: group_row(db,uid,group)
             if action is None and verb=="GET":
-                with self.db_lock,self.database() as db: result=listen_state(db,group)
+                with self.db_lock,self.database() as db: result=listen_state(db,group,uid=uid)
                 return handler.reply(200,result)
             if action=="queue" and verb=="POST":
                 body=handler.body(MAX_BODY)
@@ -599,6 +915,68 @@ class Service:
                 if not set(body)<= {"action","positionMs","itemId"} or not isinstance(body.get("action"),str): raise ValueError("Invalid playback action")
                 with self.db_lock,self.database() as db: result=listen_action(db,group,uid,body["action"],body.get("positionMs",0),body.get("itemId",0))
                 return handler.reply(200,result)
+            if action=="settings" and verb=="POST":
+                body=handler.body(MAX_BODY)
+                with self.db_lock,self.database() as db: result=listen_settings(db,group,uid,body)
+                return handler.reply(200,result)
+            if action=="host" and verb=="POST":
+                body=handler.body(MAX_BODY)
+                if set(body)!={"userId"}: raise ValueError("Invalid host transfer")
+                with self.db_lock,self.database() as db:
+                    group_row(db,uid,group)
+                    result=listen_settings(db,group,uid,{"controllerId":body["userId"]})
+                return handler.reply(200,result)
+            if action=="history" and verb=="GET":
+                query=urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query)
+                with self.db_lock,self.database() as db:
+                    result=listen_history(db,group,uid,int(query.get("limit",[20])[0]))
+                return handler.reply(200,result)
+            if action=="reactions" and verb=="GET":
+                query=urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query)
+                track_id=int(query["trackId"][0]) if "trackId" in query else None
+                limit=int(query.get("limit",[100])[0])
+                with self.db_lock,self.database() as db:
+                    result=listen_reactions(db,group,uid,track_id,limit)
+                return handler.reply(200,result)
+            if action=="reactions" and verb=="POST":
+                body=handler.body(MAX_BODY)
+                with self.db_lock,self.database() as db:
+                    group_row(db,uid,group)
+                    result=listen_react(db,group,uid,body)
+                return handler.reply(200,result)
+            if action=="save" and verb=="POST":
+                body=handler.body(MAX_BODY)
+                if not isinstance(body,dict) or "title" not in body or not set(body)<={"title","sessionId","includeQueue"}: raise ValueError("Invalid playlist save")
+                title=body["title"]
+                if not isinstance(title,str): raise ValueError("Invalid playlist title")
+                title=title.strip()
+                if not title or len(title)>80 or any(ord(ch)<32 for ch in title): raise ValueError("Invalid playlist title")
+                session_id=body.get("sessionId")
+                include_queue=body.get("includeQueue",False)
+                if type(include_queue) is not bool: raise ValueError("Invalid playlist save")
+                with self.db_lock,self.database() as db: tracks=listen_save_tracks(db,group,uid,session_id,include_queue)
+                if not tracks: raise ChatError("not_found","Nothing to save")
+                result=self.create_playlist(token,title,tracks)
+                return handler.reply(200,result)
+        match=re.fullmatch(r"/v1/chat/groups/(\d+)/invites",path)
+        if match:
+            group=int(match[1])
+            if verb!="POST": raise ValueError("Invalid invite request")
+            body=handler.body(MAX_BODY)
+            if not set(body)<={"expiresInHours"}: raise ValueError("Invalid invite request")
+            with self.db_lock,self.database() as db:
+                result=create_invite(db,uid,group,body.get("expiresInHours",24))
+            return handler.reply(200,result)
+        match=re.fullmatch(r"/v1/chat/invites/([A-Za-z0-9]+)",path)
+        if match and verb=="GET":
+            with self.db_lock,self.database() as db: result=invite_preview(db,uid,match[1])
+            return handler.reply(200,result)
+        match=re.fullmatch(r"/v1/chat/invites/([A-Za-z0-9]+)/join",path)
+        if match and verb=="POST":
+            body=handler.body(MAX_BODY)
+            if body: raise ValueError("Invalid invite join")
+            with self.db_lock,self.database() as db: result=join_invite(db,uid,match[1])
+            return handler.reply(200,result)
         if path=="/v1/chat/block" and verb=="POST":
             body=handler.body(MAX_BODY)
             if set(body)!={"peerId","blocked"}: raise ValueError("Invalid block fields")
