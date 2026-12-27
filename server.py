@@ -12,6 +12,7 @@ import signal
 import sqlite3
 import personal
 import community
+import studio
 import chat
 import operations
 import backup
@@ -148,6 +149,7 @@ def database():
     chat.initialize(connection)
     personal.initialize(connection)
     community.initialize(connection)
+    studio.initialize(connection)
     operations.initialize(connection)
     connection.commit()
     try:
@@ -712,6 +714,33 @@ class Handler(BaseHTTPRequestHandler):
                 user_id, _ = RELAY.identity(self.headers.get("Authorization", ""))
                 touch_activity(user_id)
                 return self.reply(200, {"user_id": user_id, "admin": user_id == admin_id()})
+            if path == "/v1/community/studio" and self.command == "POST":
+                user_id, token = RELAY.identity(self.headers.get("Authorization", ""))
+                body = self.body()
+                if not isinstance(body, dict):
+                    raise ValueError("Invalid request")
+                if "owner" in body and body["owner"] != user_id:
+                    raise PermissionError("Account changed")
+                op = body.get("op")
+                if op in ("presence", "finish") and body.get("trackId"):
+                    tid = community.track_id(body["trackId"])
+                    with DB_LOCK, database() as db:
+                        if op == "presence" and not studio.profile(db, user_id)["visible"]:
+                            return self.reply(200, {})
+                        missing = tid not in community.cached(db, [tid])
+                    if missing:
+                        if not self.throttle("studio-track", 60):
+                            return self.reply(429, {"error": "Slow down"})
+                        raw = soundcloud_request(f"https://api.soundcloud.com/tracks/soundcloud%3Atracks%3A{tid}", token=token, timeout=6)
+                        if community.public_track(raw)["id"] != tid:
+                            raise ValueError("Track mismatch")
+                        with DB_LOCK, database() as db:
+                            community.save_track(db, raw)
+                # admin_id() obtains DB_LOCK itself. Keep it outside the transaction.
+                owner = admin_id() if op in ("profile", "case", "save", "privacy", "submit", "moderate") else None
+                with DB_LOCK, database() as db:
+                    result = studio.handle(db, user_id, owner, body)
+                return self.reply(200, result)
             if path in ("/v1/community/home", "/v1/community/role") and self.command == "GET":
                 user_id, token = RELAY.identity(self.headers.get("Authorization", ""))
                 owner = admin_id()

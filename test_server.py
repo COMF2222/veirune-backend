@@ -18,6 +18,28 @@ import server
 
 
 class BrokerTest(unittest.TestCase):
+    def test_studio_tracks_require_approved_identity_and_opt_in(self):
+        path = "/v1/community/studio"
+        track = dict(id=14, title="Local fixture", duration=90000, sharing="public")
+        with patch.object(server, "profile", return_value=(1, "Owner", "owner")):
+            server.allowed(1, "Owner", "owner")
+        with patch.object(server.RELAY, "identity", return_value=(1, "fixture")), patch.object(server,"soundcloud_request",return_value=track) as lookup:
+            def post(op, **fields):
+                return self.call(path, dict(op=op, **fields), token="fixture")
+            self.assertEqual(post("presence", owner=7, trackId=14)[0],403)
+            self.assertEqual(post("presence", owner=1, trackId=14)[0],200)
+            lookup.assert_not_called()
+            self.assertFalse(post("profile")[1]["visible"])
+            self.assertTrue(post("privacy", visible=True)[1]["visible"])
+            self.assertEqual(post("presence", trackId=14)[0],200)
+            self.assertEqual(post("live")[1][0]["track"]["title"],"Local fixture")
+            self.assertEqual(post("finish", trackId=14, listened=89000)[0],200)
+            self.assertEqual(post("chart",days=7)[1][0]["plays"],1)
+            lookup.assert_called_once()
+            self.assertEqual(post("presence", trackId=0)[0],200)
+            self.assertEqual(post("live"), (200, []))
+
+
     def test_web_resolution_requires_oauth_and_forwards_only_the_platform_choice(self):
         with patch.object(server,'web_playback') as factory:
             factory.return_value.resolve.return_value = {'duration_ms':127000}
@@ -72,7 +94,7 @@ class BrokerTest(unittest.TestCase):
     @patch.object(server,'profile',return_value=(1,'Owner','owner'))
     def test_browser_cors_is_only_enabled_for_public_availability(self, profile):
         for path in ('/health','/v1/status','/v1/admin/operations'):
-            request=urllib.request.Request(self.base+path,headers={'Origin':'https://fastcloud.comf.workers.dev','Authorization':'OAuth owner'})
+            request=urllib.request.Request(self.base+path,headers={'Origin':'https://veirune.comf.workers.dev','Authorization':'OAuth owner'})
             with urllib.request.urlopen(request) as response:
                 self.assertEqual(response.headers.get('Access-Control-Allow-Origin'),None if '/admin/' in path else '*')
                 self.assertIsNone(response.headers.get('Access-Control-Allow-Credentials'))

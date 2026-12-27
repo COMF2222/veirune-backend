@@ -85,7 +85,7 @@ def public_track(raw):
 def save_track(db, raw, now=None):
     value = public_track(raw)
     stamp = int(time.time() if now is None else now)
-    db.execute("DELETE FROM community_tracks WHERE checked<? AND track_id NOT IN (SELECT track_id FROM community_picks)", (stamp-7*86400,))
+    db.execute("DELETE FROM community_tracks WHERE checked<? AND track_id NOT IN (SELECT track_id FROM community_picks)", (stamp-61*86400,))
     db.execute("INSERT INTO community_tracks VALUES(?,?,?) ON CONFLICT(track_id) DO UPDATE SET value=excluded.value,checked=excluded.checked",
                (value["id"], json.dumps(value, ensure_ascii=False), stamp))
     return value

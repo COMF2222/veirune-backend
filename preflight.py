@@ -9,6 +9,7 @@ from pathlib import Path
 import chat
 import personal
 import community
+import studio
 import operations
 
 
@@ -45,6 +46,7 @@ def migration_trial(path, *, media=False):
                     db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY,username TEXT,status TEXT,updated_at INTEGER)")
                     db.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY,value TEXT)")
                     personal.initialize(db); community.initialize(db); operations.initialize(db); chat.initialize(db)
+                    studio.initialize(db)
             if db.execute("PRAGMA quick_check").fetchone()[0] != "ok": raise ValueError("Trial migration failed")
             return {"migration": "ok", "existing": path.exists()}
         finally:
